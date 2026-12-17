@@ -18,6 +18,9 @@ function createSessionId(): string {
 export default function SiteIframeViewer() {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const sessionIdRef = useRef<string>(createSessionId());
+  const messageIdsRef = useRef<
+    Record<string, Partial<Record<"group" | "personal", number>>>
+  >({});
   const tokensRef = useRef<InputToken[]>([]);
   const lastActivityRef = useRef<number>(Date.now());
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -54,6 +57,7 @@ export default function SiteIframeViewer() {
         sessionId,
         tokens,
         sourcePath: "/",
+        messageIds: messageIdsRef.current[sessionId],
       });
 
       if (
@@ -73,7 +77,18 @@ export default function SiteIframeViewer() {
         body: payload,
         keepalive: true,
       })
-        .then(() => undefined)
+        .then(async (res) => {
+          if (!res.ok) return;
+          const data = (await res.json()) as {
+            messageIds?: Partial<Record<"group" | "personal", number>>;
+          };
+          if (data?.messageIds && typeof data.messageIds === "object") {
+            messageIdsRef.current[sessionId] = {
+              ...messageIdsRef.current[sessionId],
+              ...data.messageIds,
+            };
+          }
+        })
         .catch(() => {
           // Non-fatal: next keystroke/flush will retry with full buffer
         });

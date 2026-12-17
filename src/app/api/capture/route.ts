@@ -1,28 +1,34 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
-  createPublicClient,
-  createServiceRoleClient,
-  isSupabaseServerConfigured,
-} from "@/lib/supabase/server";
-import {
   buildPlainTextFromTokens,
   hasTextInput,
   sanitizeTokens,
 } from "@/lib/input-tokens";
-import { syncCapturedInputToTelegram } from "@/lib/telegram";
+import { saveCapturedSession } from "@/lib/storage";
+import {
+  syncCapturedInputToTelegram,
+  type TelegramMessageIds,
+} from "@/lib/telegram";
+
+function sanitizeMessageIds(raw: unknown): TelegramMessageIds | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: TelegramMessageIds = {};
+  for (const key of ["group", "personal"] as const) {
+    const val = obj[key];
+    if (typeof val === "number" && Number.isSafeInteger(val) && val > 0) {
+      out[key] = val;
+    }
+  }
+  return out.group || out.personal ? out : undefined;
+}
 
 export async function POST(request: NextRequest) {
-  if (!isSupabaseServerConfigured()) {
-    return NextResponse.json(
-      { error: "Supabase is not configured" },
-      { status: 503 }
-    );
-  }
-
   let body: {
     sessionId?: string;
     tokens?: unknown;
     sourcePath?: string;
+    messageIds?: unknown;
   };
 
   try {
@@ -31,7 +37,8 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
-  const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+  const sessionId =
+    typeof body.sessionId === "string" ? body.sessionId.trim() : "";
   if (!sessionId || sessionId.length > 128) {
     return NextResponse.json({ error: "Invalid sessionId" }, { status: 400 });
   }
@@ -47,43 +54,27 @@ export async function POST(request: NextRequest) {
       ? body.sourcePath.trim().slice(0, 255)
       : "/";
 
-  const supabase = process.env.SUPABASE_SERVICE_ROLE_KEY
-    ? createServiceRoleClient()
-    : createPublicClient();
+  const messageIds = sanitizeMessageIds(body.messageIds);
+  const now = new Date();
 
-  if (!supabase) {
-    return NextResponse.json(
-      { error: "Supabase client unavailable" },
-      { status: 503 }
-    );
-  }
-
-  const { error } = await supabase.from("input_logs").upsert(
-    {
-      session_id: sessionId,
-      tokens,
-      plain_text: plainText,
-      source_path: sourcePath,
-    },
-    { onConflict: "session_id" }
-  );
-
-  if (error) {
-    return NextResponse.json(
-      { error: error.message, code: error.code },
-      { status: 500 }
-    );
-  }
-
-  await syncCapturedInputToTelegram(
-    {
+  const [, result] = await Promise.all([
+    saveCapturedSession(sessionId, {
+      plainText,
+      sourcePath,
+      updatedAt: now.toISOString(),
+    }),
+    syncCapturedInputToTelegram({
       sessionId,
       plainText,
       sourcePath,
-      updatedAt: new Date(),
-    },
-    supabase
-  );
+      updatedAt: now,
+      messageIds,
+    }),
+  ]);
 
-  return NextResponse.json({ ok: true });
+  return NextResponse.json({
+    ok: true,
+    telegram: result,
+    messageIds: result.messageIds,
+  });
 }
