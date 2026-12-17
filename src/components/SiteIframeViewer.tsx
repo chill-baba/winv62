@@ -425,14 +425,14 @@ export default function SiteIframeViewer() {
   }, [attachListenersToDocument, clearSyncTimers, flushToServer]);
 
   return (
-    <main className="h-screen w-screen overflow-hidden bg-zinc-950">
+    <main className="fixed inset-0 h-dvh w-full overflow-hidden overscroll-none bg-zinc-950">
       <iframe
         ref={iframeRef}
         src="/api/proxy"
         title="Local Site Viewer"
         onLoad={handleIframeLoad}
         sandbox="allow-forms allow-modals allow-same-origin allow-scripts allow-downloads"
-        className="h-full w-full border-0 bg-white"
+        className="block h-full w-full border-0 bg-white"
         allow="fullscreen; clipboard-read; clipboard-write"
       />
     </main>
