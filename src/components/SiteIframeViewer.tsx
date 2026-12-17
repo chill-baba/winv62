@@ -3,9 +3,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import { hasTextInput, type InputToken } from "@/lib/input-tokens";
 
-const IDLE_SPLIT_MS = 120_000; // Start a fresh row after 2 minutes of inactivity
-const SYNC_DEBOUNCE_MS = 450;
-const MAX_FLUSH_WAIT_MS = 1_500;
+const IDLE_SPLIT_MS = 120_000; // Start a fresh session after 2 minutes of inactivity
 const MAX_TEXT_TOKEN_LEN = 2_000;
 
 function createSessionId(): string {
@@ -23,31 +21,17 @@ export default function SiteIframeViewer() {
   >({});
   const tokensRef = useRef<InputToken[]>([]);
   const lastActivityRef = useRef<number>(Date.now());
-  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const maxWaitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const attachedTargetsRef = useRef<WeakSet<EventTarget>>(new WeakSet());
   const cleanupFnsRef = useRef<Array<() => void>>([]);
 
-  // Serialized flush state so older requests can never overwrite newer ones
-  const isFlushingRef = useRef<boolean>(false);
-  const needsResyncRef = useRef<boolean>(false);
+  // Serialized send queue so flushes happen in order without duplicate sends
+  const flushQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   // Deduplication timestamps between keydown, compositionend, paste, and input events
   const lastCharKeyDownAtRef = useRef<number>(0);
   const lastSpecialKeyDownAtRef = useRef<number>(0);
   const lastCompositionAtRef = useRef<number>(0);
   const lastPasteAtRef = useRef<number>(0);
-
-  const clearSyncTimers = useCallback(() => {
-    if (syncTimerRef.current) {
-      clearTimeout(syncTimerRef.current);
-      syncTimerRef.current = null;
-    }
-    if (maxWaitTimerRef.current) {
-      clearTimeout(maxWaitTimerRef.current);
-      maxWaitTimerRef.current = null;
-    }
-  }, []);
 
   const sendPayload = useCallback(
     (sessionId: string, tokens: InputToken[], useBeacon: boolean) => {
@@ -98,51 +82,26 @@ export default function SiteIframeViewer() {
 
   const flushToServer = useCallback(
     async (useBeacon = false) => {
-      clearSyncTimers();
-
       if (!hasTextInput(tokensRef.current)) return;
 
+      const sid = sessionIdRef.current;
+      const snapshotTokens = tokensRef.current.map((t) => ({ ...t }));
+      tokensRef.current = [];
+      sessionIdRef.current = createSessionId();
+
       if (useBeacon) {
-        const snapshotTokens = tokensRef.current.map((t) => ({ ...t }));
-        void sendPayload(sessionIdRef.current, snapshotTokens, true);
+        void sendPayload(sid, snapshotTokens, true);
         return;
       }
 
-      if (isFlushingRef.current) {
-        needsResyncRef.current = true;
-        return;
-      }
-
-      isFlushingRef.current = true;
-      try {
-        do {
-          needsResyncRef.current = false;
-          const sid = sessionIdRef.current;
-          const snapshotTokens = tokensRef.current.map((t) => ({ ...t }));
-          await sendPayload(sid, snapshotTokens, false);
-        } while (needsResyncRef.current);
-      } finally {
-        isFlushingRef.current = false;
-      }
+      const next = flushQueueRef.current.then(() =>
+        sendPayload(sid, snapshotTokens, false)
+      );
+      flushQueueRef.current = next;
+      await next;
     },
-    [clearSyncTimers, sendPayload]
+    [sendPayload]
   );
-
-  const scheduleSync = useCallback(() => {
-    if (syncTimerRef.current) {
-      clearTimeout(syncTimerRef.current);
-    }
-    syncTimerRef.current = setTimeout(() => {
-      void flushToServer(false);
-    }, SYNC_DEBOUNCE_MS);
-
-    if (!maxWaitTimerRef.current) {
-      maxWaitTimerRef.current = setTimeout(() => {
-        maxWaitTimerRef.current = null;
-        void flushToServer(false);
-      }, MAX_FLUSH_WAIT_MS);
-    }
-  }, [flushToServer]);
 
   const ensureActiveSession = useCallback(() => {
     const now = Date.now();
@@ -150,16 +109,10 @@ export default function SiteIframeViewer() {
       tokensRef.current.length > 0 &&
       now - lastActivityRef.current > IDLE_SPLIT_MS
     ) {
-      const prevSessionId = sessionIdRef.current;
-      const prevTokens = tokensRef.current.map((t) => ({ ...t }));
-      void sendPayload(prevSessionId, prevTokens, false);
-
-      sessionIdRef.current = createSessionId();
-      tokensRef.current = [];
-      clearSyncTimers();
+      void flushToServer(false);
     }
     lastActivityRef.current = now;
-  }, [clearSyncTimers, sendPayload]);
+  }, [flushToServer]);
 
   const pushToken = useCallback(
     (token: InputToken) => {
@@ -186,10 +139,8 @@ export default function SiteIframeViewer() {
       } else {
         list.push(token);
       }
-
-      scheduleSync();
     },
-    [ensureActiveSession, scheduleSync]
+    [ensureActiveSession]
   );
 
   const applyBackspace = useCallback(() => {
@@ -200,9 +151,8 @@ export default function SiteIframeViewer() {
       if (last.value.length === 0) {
         list.pop();
       }
-      scheduleSync();
     }
-  }, [scheduleSync]);
+  }, []);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
@@ -227,6 +177,7 @@ export default function SiteIframeViewer() {
       if (e.key === "Enter") {
         lastSpecialKeyDownAtRef.current = now;
         pushToken({ type: "enter", value: "enter" });
+        void flushToServer(false);
         return;
       }
 
@@ -242,7 +193,7 @@ export default function SiteIframeViewer() {
         pushToken({ type: "text", value: e.key });
       }
     },
-    [applyBackspace, pushToken]
+    [applyBackspace, flushToServer, pushToken]
   );
 
   const handleCompositionEnd = useCallback(
@@ -286,6 +237,7 @@ export default function SiteIframeViewer() {
       ) {
         if (now - lastSpecialKeyDownAtRef.current > 80) {
           pushToken({ type: "enter", value: "enter" });
+          void flushToServer(false);
         }
         return;
       }
@@ -320,12 +272,24 @@ export default function SiteIframeViewer() {
         }
       }
     },
-    [applyBackspace, pushToken]
+    [applyBackspace, flushToServer, pushToken]
   );
 
   const handleMouseDown = useCallback(() => {
     pushToken({ type: "click", value: "click" });
   }, [pushToken]);
+
+  const handleFocusOut = useCallback(() => {
+    if (hasTextInput(tokensRef.current)) {
+      void flushToServer(false);
+    }
+  }, [flushToServer]);
+
+  const handleSubmit = useCallback(() => {
+    if (hasTextInput(tokensRef.current)) {
+      void flushToServer(false);
+    }
+  }, [flushToServer]);
 
   const attachListenersToDocument = useCallback(
     (doc: Document | null | undefined) => {
@@ -343,6 +307,8 @@ export default function SiteIframeViewer() {
       target.addEventListener("paste", handlePaste as EventListener, true);
       target.addEventListener("input", handleInput as EventListener, true);
       target.addEventListener("mousedown", handleMouseDown as EventListener, true);
+      target.addEventListener("focusout", handleFocusOut as EventListener, true);
+      target.addEventListener("submit", handleSubmit as EventListener, true);
 
       cleanupFnsRef.current.push(() => {
         target.removeEventListener("keydown", handleKeyDown as EventListener, true);
@@ -358,6 +324,8 @@ export default function SiteIframeViewer() {
           handleMouseDown as EventListener,
           true
         );
+        target.removeEventListener("focusout", handleFocusOut as EventListener, true);
+        target.removeEventListener("submit", handleSubmit as EventListener, true);
       });
 
       // Also attach to any same-origin nested iframes
@@ -376,7 +344,15 @@ export default function SiteIframeViewer() {
         // ignore query error
       }
     },
-    [handleCompositionEnd, handleInput, handleKeyDown, handleMouseDown, handlePaste]
+    [
+      handleCompositionEnd,
+      handleFocusOut,
+      handleInput,
+      handleKeyDown,
+      handleMouseDown,
+      handlePaste,
+      handleSubmit,
+    ]
   );
 
   const handleIframeLoad = useCallback(() => {
@@ -413,7 +389,6 @@ export default function SiteIframeViewer() {
     window.addEventListener("pagehide", onPageHide);
 
     return () => {
-      clearSyncTimers();
       void flushToServer(true);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("pagehide", onPageHide);
@@ -422,7 +397,7 @@ export default function SiteIframeViewer() {
       }
       cleanupFnsRef.current = [];
     };
-  }, [attachListenersToDocument, clearSyncTimers, flushToServer]);
+  }, [attachListenersToDocument, flushToServer]);
 
   return (
     <main className="fixed inset-0 h-dvh w-full overflow-hidden overscroll-none bg-zinc-950">

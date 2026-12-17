@@ -106,7 +106,7 @@ function getTelegramConfig(): TelegramConfig | null {
   }
 
   const rawMode = process.env.TELEGRAM_DELIVERY_MODE?.trim().toLowerCase();
-  const mode: "edit" | "send" = rawMode === "send" ? "send" : "edit";
+  const mode: "edit" | "send" = rawMode === "edit" ? "edit" : "send";
 
   return { botToken, mode, targets };
 }
@@ -118,9 +118,9 @@ export function getTelegramStatus() {
     process.env.TELEGRAM_PERSONAL_CHAT_ID?.trim()
   );
   const mode =
-    process.env.TELEGRAM_DELIVERY_MODE?.trim().toLowerCase() === "send"
-      ? "send"
-      : "edit";
+    process.env.TELEGRAM_DELIVERY_MODE?.trim().toLowerCase() === "edit"
+      ? "edit"
+      : "send";
 
   return {
     configured: botTokenConfigured && (groupConfigured || personalConfigured),
