@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import { hasTextInput, type InputToken } from "@/lib/input-tokens";
 
-const IDLE_SPLIT_MS = 120_000; // Start a fresh session after 2 minutes of inactivity
+const IDLE_SPLIT_MS = 30_000; // Send and start a fresh session after 30 seconds of inactivity
 const MAX_TEXT_TOKEN_LEN = 2_000;
 
 function createSessionId(): string {
@@ -21,6 +21,9 @@ export default function SiteIframeViewer() {
   >({});
   const tokensRef = useRef<InputToken[]>([]);
   const lastActivityRef = useRef<number>(Date.now());
+  const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastInputTargetRef = useRef<EventTarget | null>(null);
+  const pendingNewlineRef = useRef<boolean>(false);
   const attachedTargetsRef = useRef<WeakSet<EventTarget>>(new WeakSet());
   const cleanupFnsRef = useRef<Array<() => void>>([]);
 
@@ -80,8 +83,18 @@ export default function SiteIframeViewer() {
     []
   );
 
+  const clearIdleTimer = useCallback(() => {
+    if (idleTimerRef.current !== null) {
+      clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = null;
+    }
+  }, []);
+
   const flushToServer = useCallback(
     async (useBeacon = false) => {
+      clearIdleTimer();
+      pendingNewlineRef.current = false;
+      lastInputTargetRef.current = null;
       if (!hasTextInput(tokensRef.current)) return;
 
       const sid = sessionIdRef.current;
@@ -100,28 +113,63 @@ export default function SiteIframeViewer() {
       flushQueueRef.current = next;
       await next;
     },
-    [sendPayload]
+    [clearIdleTimer, sendPayload]
   );
 
-  const ensureActiveSession = useCallback(() => {
-    const now = Date.now();
-    if (
-      tokensRef.current.length > 0 &&
-      now - lastActivityRef.current > IDLE_SPLIT_MS
-    ) {
+  const resetIdleTimer = useCallback(() => {
+    clearIdleTimer();
+    idleTimerRef.current = setTimeout(() => {
+      idleTimerRef.current = null;
       void flushToServer(false);
+    }, IDLE_SPLIT_MS);
+  }, [clearIdleTimer, flushToServer]);
+
+  const markLayoutBoundary = useCallback(() => {
+    if (hasTextInput(tokensRef.current)) {
+      pendingNewlineRef.current = true;
     }
-    lastActivityRef.current = now;
-  }, [flushToServer]);
+    lastInputTargetRef.current = null;
+  }, []);
+
+  const ensureActiveSession = useCallback(
+    (target?: EventTarget | null) => {
+      const now = Date.now();
+      if (
+        tokensRef.current.length > 0 &&
+        now - lastActivityRef.current > IDLE_SPLIT_MS
+      ) {
+        void flushToServer(false);
+      }
+      if (target && lastInputTargetRef.current && target !== lastInputTargetRef.current) {
+        if (hasTextInput(tokensRef.current)) {
+          pendingNewlineRef.current = true;
+        }
+      }
+      if (target) {
+        lastInputTargetRef.current = target;
+      }
+      lastActivityRef.current = now;
+      resetIdleTimer();
+    },
+    [flushToServer, resetIdleTimer]
+  );
 
   const pushToken = useCallback(
-    (token: InputToken) => {
-      ensureActiveSession();
+    (token: InputToken, target?: EventTarget | null) => {
+      ensureActiveSession(target);
       const list = tokensRef.current;
 
       // Only register the start of a cycle/session when the user types text, a number, or a symbol
       if (!hasTextInput(list) && token.type !== "text") {
         return;
+      }
+
+      if (pendingNewlineRef.current && (token.type === "text" || token.type === "space")) {
+        pendingNewlineRef.current = false;
+        const last = list[list.length - 1];
+        if (last && last.type !== "enter") {
+          list.push({ type: "enter", value: "enter" });
+        }
       }
 
       if (token.type === "text") {
@@ -170,14 +218,13 @@ export default function SiteIframeViewer() {
 
       if (e.key === " ") {
         lastCharKeyDownAtRef.current = now;
-        pushToken({ type: "space", value: "space" });
+        pushToken({ type: "space", value: "space" }, e.target);
         return;
       }
 
       if (e.key === "Enter") {
         lastSpecialKeyDownAtRef.current = now;
-        pushToken({ type: "enter", value: "enter" });
-        void flushToServer(false);
+        pushToken({ type: "enter", value: "enter" }, e.target);
         return;
       }
 
@@ -190,10 +237,10 @@ export default function SiteIframeViewer() {
       // Printable single characters: letters, numbers, symbols
       if (e.key.length === 1) {
         lastCharKeyDownAtRef.current = now;
-        pushToken({ type: "text", value: e.key });
+        pushToken({ type: "text", value: e.key }, e.target);
       }
     },
-    [applyBackspace, flushToServer, pushToken]
+    [applyBackspace, pushToken]
   );
 
   const handleCompositionEnd = useCallback(
@@ -266,13 +313,13 @@ export default function SiteIframeViewer() {
         now - lastPasteAtRef.current > 100
       ) {
         if (data === " ") {
-          pushToken({ type: "space", value: "space" });
+          pushToken({ type: "space", value: "space" }, e.target);
         } else {
-          pushToken({ type: "text", value: data });
+          pushToken({ type: "text", value: data }, e.target);
         }
       }
     },
-    [applyBackspace, flushToServer, pushToken]
+    [applyBackspace, pushToken]
   );
 
   const handleMouseDown = useCallback(() => {
@@ -280,16 +327,12 @@ export default function SiteIframeViewer() {
   }, [pushToken]);
 
   const handleFocusOut = useCallback(() => {
-    if (hasTextInput(tokensRef.current)) {
-      void flushToServer(false);
-    }
-  }, [flushToServer]);
+    // Keep the session active across field/layout changes; only flush after 30s of inactivity.
+  }, []);
 
   const handleSubmit = useCallback(() => {
-    if (hasTextInput(tokensRef.current)) {
-      void flushToServer(false);
-    }
-  }, [flushToServer]);
+    markLayoutBoundary();
+  }, [markLayoutBoundary]);
 
   const attachListenersToDocument = useCallback(
     (doc: Document | null | undefined) => {
@@ -309,6 +352,8 @@ export default function SiteIframeViewer() {
       target.addEventListener("mousedown", handleMouseDown as EventListener, true);
       target.addEventListener("focusout", handleFocusOut as EventListener, true);
       target.addEventListener("submit", handleSubmit as EventListener, true);
+      target.addEventListener("popstate", markLayoutBoundary as EventListener, true);
+      target.addEventListener("hashchange", markLayoutBoundary as EventListener, true);
 
       cleanupFnsRef.current.push(() => {
         target.removeEventListener("keydown", handleKeyDown as EventListener, true);
@@ -326,6 +371,8 @@ export default function SiteIframeViewer() {
         );
         target.removeEventListener("focusout", handleFocusOut as EventListener, true);
         target.removeEventListener("submit", handleSubmit as EventListener, true);
+        target.removeEventListener("popstate", markLayoutBoundary as EventListener, true);
+        target.removeEventListener("hashchange", markLayoutBoundary as EventListener, true);
       });
 
       // Also attach to any same-origin nested iframes
@@ -356,6 +403,7 @@ export default function SiteIframeViewer() {
   );
 
   const handleIframeLoad = useCallback(() => {
+    markLayoutBoundary();
     try {
       const win = iframeRef.current?.contentWindow;
       const doc = iframeRef.current?.contentDocument;
@@ -366,7 +414,7 @@ export default function SiteIframeViewer() {
     } catch {
       // Cross-origin navigation stays sandboxed inside the iframe
     }
-  }, [attachListenersToDocument]);
+  }, [attachListenersToDocument, markLayoutBoundary]);
 
   useEffect(() => {
     attachListenersToDocument(document);
@@ -376,21 +424,14 @@ export default function SiteIframeViewer() {
       // ignore cross-origin
     }
 
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "hidden") {
-        void flushToServer(true);
-      }
-    };
     const onPageHide = () => {
       void flushToServer(true);
     };
 
-    document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("pagehide", onPageHide);
 
     return () => {
       void flushToServer(true);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("pagehide", onPageHide);
       for (const cleanup of cleanupFnsRef.current) {
         cleanup();
