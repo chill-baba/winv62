@@ -72,10 +72,34 @@ async function runRedisCommand<T = unknown>(
   }
 }
 
+export interface StoredDeliveryStatus {
+  groupSent: boolean;
+  personalSent: boolean;
+  allSent: boolean;
+  lastError?: string;
+}
+
 export interface StoredCaptureSession {
   plainText: string;
   sourcePath: string;
   updatedAt: string;
+  deliveryStatus?: StoredDeliveryStatus;
+}
+
+export async function getCapturedSession(
+  sessionId: string
+): Promise<StoredCaptureSession | null> {
+  if (!isStorageConfigured()) return null;
+  const raw = await runRedisCommand<string | null>([
+    "GET",
+    `capture:${sessionId}`,
+  ]);
+  if (!raw || typeof raw !== "string") return null;
+  try {
+    return JSON.parse(raw) as StoredCaptureSession;
+  } catch {
+    return null;
+  }
 }
 
 export async function saveCapturedSession(
@@ -90,6 +114,25 @@ export async function saveCapturedSession(
     "EX",
     STORAGE_TTL_SECONDS,
   ]);
+}
+
+export async function saveFailedCapture(
+  sessionId: string,
+  data: StoredCaptureSession
+): Promise<void> {
+  if (!isStorageConfigured()) return;
+  await runRedisCommand([
+    "SET",
+    `capture_failed:${sessionId}`,
+    JSON.stringify(data),
+    "EX",
+    STORAGE_TTL_SECONDS,
+  ]);
+}
+
+export async function deleteFailedCapture(sessionId: string): Promise<void> {
+  if (!isStorageConfigured()) return;
+  await runRedisCommand(["DEL", `capture_failed:${sessionId}`]);
 }
 
 export async function getTelegramMessageId(

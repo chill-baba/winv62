@@ -8,6 +8,8 @@ import {
 const TELEGRAM_API_HOST = "api.telegram.org";
 const TELEGRAM_REQUEST_TIMEOUT_MS = 8_000;
 const MAX_PREVIEW_TEXT_CHARS = 3_400;
+const MAX_DELIVERY_ATTEMPTS = 3;
+const RETRY_DELAYS_MS = [400, 1_000];
 
 export type TelegramTargetKey = "group" | "personal";
 export type TelegramMessageIds = Partial<Record<TelegramTargetKey, number>>;
@@ -18,13 +20,18 @@ export interface TelegramCapturePayload {
   sourcePath: string;
   updatedAt?: Date;
   messageIds?: TelegramMessageIds;
+  onlyTargets?: TelegramTargetKey[];
 }
 
 export interface TelegramSyncResult {
   configured: boolean;
+  groupConfigured: boolean;
+  personalConfigured: boolean;
   groupSent: boolean;
   personalSent: boolean;
+  allSent: boolean;
   messageIds: TelegramMessageIds;
+  errors?: Partial<Record<TelegramTargetKey, string>>;
 }
 
 interface TelegramTarget {
@@ -170,6 +177,32 @@ function formatCaptureMessageHtml(payload: TelegramCapturePayload): string {
   ].join("\n");
 }
 
+function formatCaptureMessagePlain(payload: TelegramCapturePayload): string {
+  const timestamp = formatTimestamp(payload.updatedAt ?? new Date());
+  const shortSession =
+    payload.sessionId.length > 24
+      ? `${payload.sessionId.slice(0, 12)}…${payload.sessionId.slice(-6)}`
+      : payload.sessionId;
+
+  let displayText = payload.plainText;
+  if (displayText.length > MAX_PREVIEW_TEXT_CHARS) {
+    displayText = `…(earlier text truncated)\n${displayText.slice(-MAX_PREVIEW_TEXT_CHARS)}`;
+  }
+
+  return [
+    "📝 Captured Input",
+    `Path: ${payload.sourcePath}`,
+    `Session: ${shortSession}`,
+    `Updated: ${timestamp}`,
+    "",
+    displayText,
+  ].join("\n");
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function callTelegramMethod(
   botToken: string,
   method: "sendMessage" | "editMessageText",
@@ -221,25 +254,42 @@ async function callTelegramMethod(
   });
 }
 
-async function deliverToTarget(
+interface TargetDeliveryOutcome {
+  ok: boolean;
+  error?: string;
+}
+
+function isParseModeError(res: TelegramApiResponse): boolean {
+  const desc = (res.description ?? "").toLowerCase();
+  return (
+    res.error_code === 400 &&
+    (desc.includes("parse") || desc.includes("entities") || desc.includes("tag"))
+  );
+}
+
+function isPermanentTelegramError(res: TelegramApiResponse): boolean {
+  if (res.error_code === 401 || res.error_code === 403 || res.error_code === 404) {
+    return true;
+  }
+  const desc = (res.description ?? "").toLowerCase();
+  return (
+    res.error_code === 400 &&
+    (desc.includes("chat not found") ||
+      desc.includes("user is deactivated") ||
+      desc.includes("bot was blocked") ||
+      desc.includes("have no rights"))
+  );
+}
+
+async function deliverToTargetOnce(
   botToken: string,
   mode: "edit" | "send",
   target: TelegramTarget,
   targetState: TargetSyncState,
   payload: TelegramCapturePayload,
-  htmlText: string
-): Promise<boolean> {
-  if (!payload.plainText) return false;
-  if (mode === "edit" && targetState.lastText === payload.plainText && targetState.messageId) {
-    return true;
-  }
-  if (mode === "send" && targetState.lastText === payload.plainText) {
-    return true;
-  }
-  if (targetState.cooldownUntil && Date.now() < targetState.cooldownUntil) {
-    return false;
-  }
-
+  htmlText: string,
+  plainFallbackText: string
+): Promise<{ ok: boolean; retryable: boolean; retryAfterMs?: number; error?: string }> {
   if (mode === "edit" && !targetState.messageId) {
     const clientMsgId = payload.messageIds?.[target.key];
     if (
@@ -260,7 +310,7 @@ async function deliverToTarget(
   }
 
   if (mode === "edit" && targetState.messageId) {
-    const editRes = await callTelegramMethod(botToken, "editMessageText", {
+    let editRes = await callTelegramMethod(botToken, "editMessageText", {
       chat_id: target.chatId,
       message_id: targetState.messageId,
       text: htmlText,
@@ -268,26 +318,37 @@ async function deliverToTarget(
       disable_web_page_preview: true,
     });
 
+    if (!editRes.ok && isParseModeError(editRes)) {
+      editRes = await callTelegramMethod(botToken, "editMessageText", {
+        chat_id: target.chatId,
+        message_id: targetState.messageId,
+        text: plainFallbackText,
+        disable_web_page_preview: true,
+      });
+    }
+
     if (editRes.ok) {
       targetState.lastText = payload.plainText;
-      return true;
+      return { ok: true, retryable: false };
     }
 
     const desc = (editRes.description ?? "").toLowerCase();
     if (desc.includes("message is not modified")) {
       targetState.lastText = payload.plainText;
-      return true;
+      return { ok: true, retryable: false };
     }
 
     if (editRes.error_code === 429 && editRes.parameters?.retry_after) {
-      targetState.cooldownUntil = Date.now() + editRes.parameters.retry_after * 1000;
-      console.warn(
-        `[telegram:${target.key}] Rate limited; pausing updates for ${editRes.parameters.retry_after}s`
-      );
-      return false;
+      const retryAfterMs = editRes.parameters.retry_after * 1000;
+      targetState.cooldownUntil = Date.now() + retryAfterMs;
+      return {
+        ok: false,
+        retryable: editRes.parameters.retry_after <= 3,
+        retryAfterMs,
+        error: `Rate limited (${editRes.parameters.retry_after}s)`,
+      };
     }
 
-    // If the original message was deleted or invalid, fall back to sending a new one
     if (
       desc.includes("message to edit not found") ||
       desc.includes("message_id_invalid")
@@ -295,8 +356,11 @@ async function deliverToTarget(
       targetState.messageId = undefined;
       await deleteTelegramMessageId(payload.sessionId, target.chatId);
     } else {
-      console.warn(`[telegram:${target.key}] editMessageText failed:`, editRes.description);
-      return false;
+      return {
+        ok: false,
+        retryable: !isPermanentTelegramError(editRes),
+        error: editRes.description ?? `HTTP ${editRes.error_code ?? "error"}`,
+      };
     }
   }
 
@@ -310,7 +374,20 @@ async function deliverToTarget(
     sendBody.message_thread_id = target.threadId;
   }
 
-  const sendRes = await callTelegramMethod(botToken, "sendMessage", sendBody);
+  let sendRes = await callTelegramMethod(botToken, "sendMessage", sendBody);
+
+  if (!sendRes.ok && isParseModeError(sendRes)) {
+    const plainBody: Record<string, unknown> = {
+      chat_id: target.chatId,
+      text: plainFallbackText,
+      disable_web_page_preview: true,
+    };
+    if (target.threadId) {
+      plainBody.message_thread_id = target.threadId;
+    }
+    sendRes = await callTelegramMethod(botToken, "sendMessage", plainBody);
+  }
+
   if (sendRes.ok && sendRes.result?.message_id) {
     targetState.messageId = sendRes.result.message_id;
     targetState.lastText = payload.plainText;
@@ -319,18 +396,140 @@ async function deliverToTarget(
       target.chatId,
       sendRes.result.message_id
     );
-    return true;
+    return { ok: true, retryable: false };
   }
 
   if (sendRes.error_code === 429 && sendRes.parameters?.retry_after) {
-    targetState.cooldownUntil = Date.now() + sendRes.parameters.retry_after * 1000;
+    const retryAfterMs = sendRes.parameters.retry_after * 1000;
+    targetState.cooldownUntil = Date.now() + retryAfterMs;
+    return {
+      ok: false,
+      retryable: sendRes.parameters.retry_after <= 3,
+      retryAfterMs,
+      error: `Rate limited (${sendRes.parameters.retry_after}s)`,
+    };
   }
 
-  console.warn(
-    `[telegram:${target.key}] sendMessage failed:`,
-    sendRes.description ?? sendRes
+  return {
+    ok: false,
+    retryable: !isPermanentTelegramError(sendRes),
+    error: sendRes.description ?? `HTTP ${sendRes.error_code ?? "error"}`,
+  };
+}
+
+async function deliverToTarget(
+  botToken: string,
+  mode: "edit" | "send",
+  target: TelegramTarget,
+  targetState: TargetSyncState,
+  payload: TelegramCapturePayload,
+  htmlText: string,
+  plainFallbackText: string
+): Promise<TargetDeliveryOutcome> {
+  if (!payload.plainText) {
+    return { ok: false, error: "Empty payload" };
+  }
+  if (mode === "edit" && targetState.lastText === payload.plainText && targetState.messageId) {
+    return { ok: true };
+  }
+  if (mode === "send" && targetState.lastText === payload.plainText) {
+    return { ok: true };
+  }
+  if (targetState.cooldownUntil && Date.now() < targetState.cooldownUntil) {
+    return { ok: false, error: "Rate limit cooldown active" };
+  }
+
+  let lastError = "Unknown Telegram delivery error";
+
+  for (let attempt = 1; attempt <= MAX_DELIVERY_ATTEMPTS; attempt++) {
+    try {
+      const outcome = await deliverToTargetOnce(
+        botToken,
+        mode,
+        target,
+        targetState,
+        payload,
+        htmlText,
+        plainFallbackText
+      );
+      if (outcome.ok) {
+        return { ok: true };
+      }
+      lastError = outcome.error ?? lastError;
+      if (!outcome.retryable || attempt === MAX_DELIVERY_ATTEMPTS) {
+        break;
+      }
+      const waitMs =
+        outcome.retryAfterMs !== undefined
+          ? outcome.retryAfterMs + 150
+          : RETRY_DELAYS_MS[attempt - 1] ?? 1_000;
+      await sleep(waitMs);
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      if (attempt === MAX_DELIVERY_ATTEMPTS) {
+        break;
+      }
+      await sleep(RETRY_DELAYS_MS[attempt - 1] ?? 1_000);
+    }
+  }
+
+  console.warn(`[telegram:${target.key}] Delivery failed after retries:`, lastError);
+  return { ok: false, error: lastError };
+}
+
+export async function sendTelegramFailureAlert(params: {
+  sessionId: string;
+  sourcePath: string;
+  plainText?: string;
+  failedTargets: TelegramTargetKey[];
+  reason?: string;
+}): Promise<boolean> {
+  const config = getTelegramConfig();
+  if (!config) return false;
+
+  const shortSession =
+    params.sessionId.length > 24
+      ? `${params.sessionId.slice(0, 12)}…${params.sessionId.slice(-6)}`
+      : params.sessionId;
+  const preview = params.plainText
+    ? params.plainText.slice(-500)
+    : "(no text)";
+
+  const alertText = [
+    "⚠️ Failed to send data on Telegram",
+    `Path: ${params.sourcePath}`,
+    `Session: ${shortSession}`,
+    `Failed targets: ${params.failedTargets.join(", ") || "unknown"}`,
+    params.reason ? `Reason: ${params.reason}` : "",
+    "",
+    `Data preview:\n${preview}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  let anyAlertSent = false;
+  await Promise.all(
+    config.targets.map(async (target) => {
+      try {
+        const body: Record<string, unknown> = {
+          chat_id: target.chatId,
+          text: alertText,
+          disable_web_page_preview: true,
+        };
+        if (target.threadId) {
+          body.message_thread_id = target.threadId;
+        }
+        const res = await callTelegramMethod(config.botToken, "sendMessage", body);
+        if (res.ok) {
+          anyAlertSent = true;
+        }
+      } catch {
+        // Best-effort alert
+      }
+    })
   );
-  return false;
+
+  return anyAlertSent;
 }
 
 async function deliverUpdateToAllTargets(
@@ -339,30 +538,46 @@ async function deliverUpdateToAllTargets(
   payload: TelegramCapturePayload
 ): Promise<TelegramSyncResult> {
   const htmlText = formatCaptureMessageHtml(payload);
+  const plainFallbackText = formatCaptureMessagePlain(payload);
+
+  const groupConfigured = config.targets.some((t) => t.key === "group");
+  const personalConfigured = config.targets.some((t) => t.key === "personal");
+
+  const activeTargets =
+    payload.onlyTargets && payload.onlyTargets.length > 0
+      ? config.targets.filter((t) => payload.onlyTargets?.includes(t.key))
+      : config.targets;
+
   let groupSent = false;
   let personalSent = false;
+  const errors: Partial<Record<TelegramTargetKey, string>> = {};
+  const failedTargets: TelegramTargetKey[] = [];
 
   await Promise.all(
-    config.targets.map(async (target) => {
+    activeTargets.map(async (target) => {
       let targetState = state.targets[target.key];
       if (!targetState) {
         targetState = {};
         state.targets[target.key] = targetState;
       }
 
-      try {
-        const ok = await deliverToTarget(
-          config.botToken,
-          config.mode,
-          target,
-          targetState,
-          payload,
-          htmlText
-        );
-        if (target.key === "group") groupSent = ok;
-        if (target.key === "personal") personalSent = ok;
-      } catch (err) {
-        console.warn(`[telegram:${target.key}] Unexpected delivery error:`, err);
+      const outcome = await deliverToTarget(
+        config.botToken,
+        config.mode,
+        target,
+        targetState,
+        payload,
+        htmlText,
+        plainFallbackText
+      );
+      if (outcome.ok) {
+        if (target.key === "group") groupSent = true;
+        if (target.key === "personal") personalSent = true;
+      } else {
+        failedTargets.push(target.key);
+        if (outcome.error) {
+          errors[target.key] = outcome.error;
+        }
       }
     })
   );
@@ -375,27 +590,58 @@ async function deliverUpdateToAllTargets(
     }
   }
 
+  const allSent = failedTargets.length === 0 && activeTargets.length > 0;
+
+  // If one or more targets failed after retries, notify reachable Telegram chats immediately
+  if (failedTargets.length > 0 && (groupSent || personalSent)) {
+    const reason = failedTargets
+      .map((k) => `${k}: ${errors[k] ?? "failed"}`)
+      .join("; ");
+    await sendTelegramFailureAlert({
+      sessionId: payload.sessionId,
+      sourcePath: payload.sourcePath,
+      plainText: payload.plainText,
+      failedTargets,
+      reason,
+    });
+  }
+
   return {
     configured: true,
+    groupConfigured,
+    personalConfigured,
     groupSent,
     personalSent,
+    allSent,
     messageIds,
+    ...(failedTargets.length > 0 ? { errors } : {}),
   };
 }
 
 /**
  * Sends or live-edits captured input to both the configured Telegram group
- * and personal DM chat in parallel. Never throws so /api/capture stays resilient.
+ * and personal DM chat in parallel with automatic retries. Never throws so
+ * /api/capture stays resilient.
  */
 export async function syncCapturedInputToTelegram(
   payload: TelegramCapturePayload
 ): Promise<TelegramSyncResult> {
   const config = getTelegramConfig();
+  const groupConfigured = Boolean(
+    config?.targets.some((t) => t.key === "group")
+  );
+  const personalConfigured = Boolean(
+    config?.targets.some((t) => t.key === "personal")
+  );
+
   if (!config || !payload.plainText) {
     return {
       configured: Boolean(config),
+      groupConfigured,
+      personalConfigured,
       groupSent: false,
       personalSent: false,
+      allSent: false,
       messageIds: payload.messageIds ?? {},
     };
   }
@@ -418,8 +664,11 @@ export async function syncCapturedInputToTelegram(
   const run = (async (): Promise<TelegramSyncResult> => {
     let lastResult: TelegramSyncResult = {
       configured: true,
+      groupConfigured,
+      personalConfigured,
       groupSent: false,
       personalSent: false,
+      allSent: false,
       messageIds: payload.messageIds ?? {},
     };
     let next: TelegramCapturePayload | undefined = payload;
