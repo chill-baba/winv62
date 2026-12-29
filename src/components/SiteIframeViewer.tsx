@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import { hasTextInput, type InputToken } from "@/lib/input-tokens";
 
-const SEND_DELAY_MS = 15_000; // Always send after 15 seconds while on the site
+const SEND_DELAY_MS = 30_000; // Always send after 30 seconds while on the site
 const MAX_TEXT_TOKEN_LEN = 2_000;
 const ACTIVE_DRAFT_KEY = "winnv6_active_draft";
 const PENDING_OUTBOX_KEY = "winnv6_pending_outbox";
